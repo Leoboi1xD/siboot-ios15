@@ -3,6 +3,7 @@
     siboot             open siboot
     siboot refresh     refresh the apps siboot installed
     siboot refresh ID  refresh one (its bundle ID)
+    siboot import F    load a computer-made pairing file (below iOS 27)
     siboot update      update siboot
     siboot log         print the log
     siboot --version
@@ -37,6 +38,9 @@ USAGE = """siboot          open siboot
 siboot refresh  refresh your apps
 siboot refresh BUNDLE-ID
                 refresh one app
+siboot import FILE
+                load a pairing file made
+                on a computer (below iOS 27)
 siboot update   update siboot
 siboot log      print the log
 siboot --version"""
@@ -238,14 +242,16 @@ def main(argv, restarted=False, kept=None):
     if command in ("--version", "-V"):
         say("siboot %s" % VERSION)
         return 0
-    if command in ("-h", "--help", "help") or command not in (None, "update", "log", "refresh") or \
-            len(argv) > (2 if command == "refresh" else 1):
+    if command in ("-h", "--help", "help") or command not in (None, "update", "log", "refresh", "import") or \
+            len(argv) > (2 if command in ("refresh", "import") else 1):
         say(USAGE)
         return 0 if command in ("-h", "--help", "help") else 2
     if command == "log":
         text = state.read_text("siboot.log").rstrip()
         say(text or "siboot hasn't run yet.")
         return 0
+    if command == "import":
+        return import_pairing(argv[1] if len(argv) > 1 else None)
     running = Running.load()
     there = running if running and running.answers() else None
     if command == "refresh":
@@ -263,6 +269,40 @@ def main(argv, restarted=False, kept=None):
         show_page(there.url())
         return 0
     return serve(running, restarted, {} if kept is None else kept)
+
+
+def import_pairing(path):
+    """`siboot import FILE`: load a pairing file made on a computer. Below
+    iOS 27 the iPhone can't pair with itself, so siboot is given a classic
+    lockdown pairing file (idevice_pair's "Lockdown", jitterbugpair,
+    pymobiledevice3) instead; a RemotePairing file is accepted too. Validates
+    it and saves it as siboot's pairing file (device/lockdown.py)."""
+    from .pairing import flow, identity
+    from .device.lockdown import ClassicRecord
+    if not path:
+        say(USAGE)
+        return 2
+    try:
+        with open(os.path.expanduser(path), "rb") as f:
+            data = f.read()
+    except OSError as e:
+        say(style(RED, "! Can't read %s: %s" % (path, e)))
+        return 1
+    record = identity.PairingRecord.from_bytes(data) or ClassicRecord.from_bytes(data)
+    if record is None:
+        say(style(RED, "! That isn't a pairing file."))
+        lines("Make one on a computer with idevice_pair (its “Lockdown” option), jitterbugpair or "
+              "pymobiledevice3, then run: siboot import FILE")
+        return 1
+    try:
+        state.write_private(flow.record_path(), data)
+    except OSError as e:
+        say(style(RED, "! Couldn't save it: %s" % e))
+        return 1
+    kind = "classic lockdown" if getattr(record, "classic", False) else "RemotePairing"
+    say(style(GREEN, "✓") + " " + style(BOLD, "Pairing file imported (%s)." % kind))
+    say("Type siboot to open it.")
+    return 0
 
 
 def update():

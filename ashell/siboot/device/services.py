@@ -29,6 +29,10 @@ class ServiceConn:
     @classmethod
     def open(cls, session, names):
         s = cls(session.connect(names))
+        # iOS 15 port: the classic lockdown route (device/lockdown.py) does the
+        # StartService inside session.connect and has no RSDCheckin exchange.
+        if not getattr(session, "rsd_checkin", True):
+            return s
         try:
             s.send({"Label": "siboot", "ProtocolVersion": "2", "Request": "RSDCheckin"})
             first = s.recv()

@@ -31,9 +31,13 @@ def record_path():
 def load_record():
     try:
         with open(record_path(), "rb") as f:
-            return identity.PairingRecord.from_bytes(f.read())
+            data = f.read()
     except OSError:
         return None
+    # iOS 15 port: a RemotePairing record (siboot's own, iOS 27) or an imported
+    # classic lockdown pairing file (iOS 15-17.3, device/lockdown.py).
+    from ..device.lockdown import ClassicRecord
+    return identity.PairingRecord.from_bytes(data) or ClassicRecord.from_bytes(data)
 
 
 class Failed(Exception):

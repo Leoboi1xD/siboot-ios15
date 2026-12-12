@@ -271,7 +271,14 @@ def hand_over(session, build, bundle_id, record, signed, sign_in=None):
         afc, whole = _container(session, bundle_id)
         try:
             docs = _documents(home)
-            for name in ("ALTPairingFile.mobiledevicepairing", "PairingFile_RemoteRP.plist"):
+            # iOS 15 port: a classic lockdown pairing file goes only to
+            # ALTPairingFile.mobiledevicepairing (what SideStore reads below
+            # iOS 17.4), and activePairingProtocol stays unset -- that marker
+            # is for the RemotePairing route. Not verified on a device.
+            classic = getattr(record, "classic", False)
+            names = (("ALTPairingFile.mobiledevicepairing",) if classic
+                     else ("ALTPairingFile.mobiledevicepairing", "PairingFile_RemoteRP.plist"))
+            for name in names:
                 path = vended(docs + name, whole)
                 if path is None:
                     raise services.ServiceError("SideStore's Documents can't be reached")
@@ -283,7 +290,8 @@ def hand_over(session, build, bundle_id, record, signed, sign_in=None):
 
                 def edit(p):
                     p["isPairingReset"] = False
-                    p["activePairingProtocol"] = "rppairing"
+                    if not classic:
+                        p["activePairingProtocol"] = "rppairing"
                     changed.extend(sidestore_anisette(p))
 
                 try:

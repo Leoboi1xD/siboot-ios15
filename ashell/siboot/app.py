@@ -15,7 +15,7 @@ import traceback
 
 from . import VERSION, ashell, catalog, handoff, held, install, loopback, mobiledata, sources, state
 from .apple import anisette, gsa, portal as portal_mod
-from .device import jit, services, session as session_mod, tcp, tls_psk, xpc
+from .device import jit, lockdown, services, session as session_mod, tcp, tls_psk, xpc
 from .log import line as log
 from .pairing import flow, netinfo
 from .sign import bundle, p12
@@ -569,7 +569,12 @@ class App:
                 self.mobile.prepare(again=kept and attempt == 1 and self.mobile.on)
                 try:
                     self.check_route()
-                    s = _bounded(lambda: session_mod.Session(record), 45, session_mod.NO_ROUTE)
+                    # iOS 15 port: an imported classic lockdown pairing file
+                    # takes the lockdownd-over-loopback route (device/lockdown.py).
+                    if getattr(record, "classic", False):
+                        s = _bounded(lambda: lockdown.ClassicSession(record), 45, session_mod.NO_ROUTE)
+                    else:
+                        s = _bounded(lambda: session_mod.Session(record), 45, session_mod.NO_ROUTE)
                 except session_mod.RefusedOnMobileData:
                     # Mobile data came back between the check and the dial.
                     self.mobile.dial_ended(False)

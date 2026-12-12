@@ -1,0 +1,322 @@
+"""iOS 15 port: the classic lockdown route.
+
+siboot's own route pairs the iPhone with itself (iOS 27, pairing/) and reaches
+every service through the RSD tunnel (iOS 17.4+, session.py). Below iOS 17.4
+neither exists: there is no RSD tunnel to open over the loopback, and the
+iPhone cannot pair with itself. This module adds the route iOS 15-17.3 use
+instead -- the one libimobiledevice and SideStore's minimuxer use:
+
+* an imported *classic* lockdown pairing file, made on a computer
+  (``idevice_pair`` "Lockdown", jitterbugpair, ``pymobiledevice3 lockdown
+  pair``): a host certificate and key, the device and root certificates, a
+  ``HostID`` and a ``SystemBUID``. Below iOS 27 the iPhone can't make this
+  itself; siboot imports it (``siboot import FILE``, see main.py).
+* a plain TCP connection to lockdownd itself at 10.7.0.1:62078, carried back
+  to the iPhone by the same loopback (WireGuard) the RSD route uses. lockdownd
+  answers there below iOS 26.4; from 26.4 on it hangs up on loopback
+  connections (SideInstaller's NOTES, SideStore#1532), so this route is for
+  iOS 15-17.3.
+* ``StartSession`` (then, when lockdownd asks for it, a TLS session presenting
+  the host certificate and key) and ``StartService`` for each service, each on
+  a fresh connection to the port lockdownd hands back -- in place of RSD's
+  ``RSDCheckin``.
+
+``ClassicSession`` presents the same interface as ``session.Session``
+(``connect(names)``, ``properties``, ``udid``, ``close``), so services.py,
+install.py and the rest work unchanged; ``services.ServiceConn.open`` skips the
+``RSDCheckin`` exchange for it (``rsd_checkin = False``). The service names the
+rest of siboot passes are RSD's ``*.shim.remote`` names; here each maps back to
+its classic lockdown name.
+
+Not verified on a device (no iOS 15 hardware here): see PORTING-IOS15.md.
+"""
+
+import os
+import plistlib
+import socket
+import ssl
+import struct
+import tempfile
+import threading
+
+from ..log import line as log
+from ..pairing.identity import Peer
+from . import session
+
+LOCKDOWN_PORT = 62078
+LABEL = "siboot"
+
+# The two names services.py uses for the lockdown "service"; on the classic
+# route GetValue is spoken to lockdownd directly, not through StartService.
+LOCKDOWN_NAMES = ("com.apple.mobile.lockdown.remote.trusted",
+                  "com.apple.mobile.lockdown.remote.untrusted")
+
+# RSD service name (what the rest of siboot passes) -> classic lockdown name.
+CLASSIC_NAMES = {
+    "com.apple.afc.shim.remote": "com.apple.afc",
+    "com.apple.mobile.installation_proxy.shim.remote": "com.apple.mobile.installation_proxy",
+    "com.apple.mobile.house_arrest.shim.remote": "com.apple.mobile.house_arrest",
+    "com.apple.misagent.shim.remote": "com.apple.misagent",
+    "com.apple.amfi.lockdown.shim.remote": "com.apple.amfi.lockdown",
+}
+
+
+class ClassicError(session.OpenError):
+    """A classic-route failure that isn't "not paired" or "no route"."""
+
+
+def _classic_name(names):
+    """The classic lockdown service name for the RSD names the rest of siboot
+    passes. Falls back to stripping ``.shim.remote`` for any not listed."""
+    for n in names:
+        if n in CLASSIC_NAMES:
+            return CLASSIC_NAMES[n]
+    n = names[0]
+    return n[:-len(".shim.remote")] if n.endswith(".shim.remote") else n
+
+
+class _SockConn:
+    """A connection with the interface services.py expects (``write_all`` /
+    ``read_exact`` / ``close``), over a plain or TLS socket to the loopback."""
+
+    def __init__(self, sock):
+        self.sock = sock
+
+    def write_all(self, data, timeout=120):
+        self.sock.settimeout(timeout)
+        self.sock.sendall(data)
+
+    def read_exact(self, n, timeout=60):
+        self.sock.settimeout(timeout)
+        out = bytearray()
+        while len(out) < n:
+            try:
+                chunk = self.sock.recv(n - len(out))
+            except socket.timeout as e:
+                raise ClassicError("the device stopped answering") from e
+            if not chunk:
+                raise ClassicError("the device closed the connection")
+            out += chunk
+        return bytes(out)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _dial(host, port):
+    try:
+        sock = socket.create_connection((host, port), timeout=15)
+    except OSError as e:
+        raise session.NoRoute(session.NO_ROUTE) from e
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return _SockConn(sock)
+
+
+def _send_plist(conn, value):
+    body = plistlib.dumps(value, fmt=plistlib.FMT_XML)
+    conn.write_all(struct.pack(">I", len(body)) + body)
+
+
+def _recv_plist(conn, timeout=60):
+    n = struct.unpack(">I", conn.read_exact(4, timeout))[0]
+    if n == 0 or n > 64 << 20:
+        raise ClassicError("bad lockdown plist length %d" % n)
+    try:
+        d = plistlib.loads(conn.read_exact(n, timeout))
+    except plistlib.InvalidFileException as e:
+        raise ClassicError("lockdownd sent a bad plist: %s" % e) from e
+    if not isinstance(d, dict):
+        raise ClassicError("lockdownd answered with a non-dictionary")
+    return d
+
+
+def _request(conn, value, timeout=60):
+    _send_plist(conn, value)
+    return _recv_plist(conn, timeout)
+
+
+def _pem(data):
+    """A certificate or key from the pairing file as PEM bytes. Classic files
+    from idevice_pair, jitterbugpair and pymobiledevice3 store PEM already."""
+    data = bytes(data)
+    if b"-----BEGIN" not in data:
+        raise ClassicError("the pairing file's certificates aren't in PEM form; make it with idevice_pair, "
+                           "jitterbugpair or pymobiledevice3")
+    return data if data.endswith(b"\n") else data + b"\n"
+
+
+def _wrap_tls(conn, record):
+    """Upgrade a lockdown connection to TLS, presenting the host certificate
+    and key from the pairing file. The device verifies us against the record
+    it kept at pairing; we don't verify the device (the loopback already
+    reaches our own iPhone), so CERT_NONE. a-Shell's OpenSSL is told to accept
+    lockdownd's old TLS and small certificate (TLS 1.0, SECLEVEL 0)."""
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="siboot-lockdown-", suffix=".pem")
+        with os.fdopen(fd, "wb") as f:
+            f.write(_pem(record.host_cert))
+            f.write(_pem(record.host_key))
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        try:
+            ctx.minimum_version = ssl.TLSVersion.TLSv1
+        except (ValueError, AttributeError):
+            pass
+        try:
+            ctx.set_ciphers("DEFAULT@SECLEVEL=0")
+        except ssl.SSLError:
+            pass
+        ctx.load_cert_chain(tmp)
+        tls = ctx.wrap_socket(conn.sock, server_side=False)
+        return _SockConn(tls)
+    except (ssl.SSLError, OSError) as e:
+        conn.close()
+        raise ClassicError("the lockdown TLS session failed: %s" % e) from e
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+class ClassicRecord:
+    """A classic lockdown pairing file, made on a computer. ``classic = True``
+    tells app.py to take the lockdown route (device.py). The object keeps the
+    file as imported (``raw``), which is also what an installed app is handed
+    below iOS 17.4 (handoff.py)."""
+
+    classic = True
+
+    def __init__(self, raw, host_id, system_buid, host_cert, host_key, device_cert, root_cert, escrow_bag, udid):
+        self.raw = raw
+        self.host_id = host_id
+        self.system_buid = system_buid
+        self.host_cert = host_cert
+        self.host_key = host_key
+        self.device_cert = device_cert
+        self.root_cert = root_cert
+        self.escrow_bag = escrow_bag
+        self.udid = udid
+        self.peer = Peer(udid=udid)
+
+    @classmethod
+    def from_bytes(cls, data):
+        """A ClassicRecord, or None when ``data`` isn't a classic lockdown
+        pairing file (so flow.load_record can try the RemotePairing layout)."""
+        try:
+            d = plistlib.loads(data)
+        except Exception:
+            return None
+        if not isinstance(d, dict):
+            return None
+        host_id, host_cert, host_key = d.get("HostID"), d.get("HostCertificate"), d.get("HostPrivateKey")
+        if not (isinstance(host_id, str) and host_id
+                and isinstance(host_cert, (bytes, bytearray))
+                and isinstance(host_key, (bytes, bytearray))):
+            return None
+        raw_bytes = lambda k: bytes(d[k]) if isinstance(d.get(k), (bytes, bytearray)) else b""
+        system_buid = d.get("SystemBUID") if isinstance(d.get("SystemBUID"), str) else ""
+        udid = d.get("UDID") if isinstance(d.get("UDID"), str) else ""
+        return cls(bytes(data), host_id, system_buid, bytes(host_cert), bytes(host_key),
+                   raw_bytes("DeviceCertificate"), raw_bytes("RootCertificate"), raw_bytes("EscrowBag"), udid)
+
+    def remote_only_xml(self):
+        """What an installed app is handed. Below iOS 17.4 the apps read a
+        classic pairing file, so hand the imported file over as it is."""
+        return self.raw
+
+    def to_xml(self):
+        return self.raw
+
+
+class ClassicSession:
+    """One live connection to lockdownd over the loopback, below iOS 17.4.
+    Same interface as session.Session: ``connect(names)``, ``properties``,
+    ``udid``, ``close``. ``rsd_checkin = False`` has services.ServiceConn.open
+    skip the RSDCheckin exchange, since StartService is done here in
+    ``connect``."""
+
+    rsd_checkin = False
+
+    def __init__(self, record):
+        self.record = record
+        self.properties = {}
+        self.services = {}  # RSD-only service map; JIT reads it, and isn't on this route
+        self.lock = threading.Lock()
+        self.host = (session.override_endpoint() or (session.LOOPBACK, LOCKDOWN_PORT))[0]
+        self.port = (session.override_endpoint() or (session.LOOPBACK, LOCKDOWN_PORT))[1]
+        self.main = _dial(self.host, self.port)
+        try:
+            self._query_type(self.main)
+            if self._start_session(self.main):
+                self.main = _wrap_tls(self.main, record)
+        except BaseException:
+            self.main.close()
+            raise
+        self.udid = record.udid or self._read_udid()
+        log("device: classic lockdown session up (iOS 15 route)")
+
+    def _query_type(self, conn):
+        t = _request(conn, {"Label": LABEL, "Request": "QueryType"}).get("Type")
+        if t and t != "com.apple.mobile.lockdown":
+            raise ClassicError("%s:%d isn't lockdownd (QueryType said %r)" % (self.host, self.port, t))
+
+    def _start_session(self, conn):
+        """StartSession with the imported record; whether lockdownd wants TLS."""
+        reply = _request(conn, {"Label": LABEL, "Request": "StartSession",
+                                "HostID": self.record.host_id, "SystemBUID": self.record.system_buid})
+        if "Error" in reply:
+            err = reply["Error"]
+            if err in ("InvalidHostID", "InvalidPairRecord", "PasswordProtected",
+                       "PairingProhibitedOverThisConnection"):
+                raise session.NotPaired()
+            raise ClassicError("StartSession refused: %r" % err)
+        self.session_id = reply.get("SessionID")
+        return bool(reply.get("EnableSessionSSL"))
+
+    def _read_udid(self):
+        try:
+            conn = _dial(self.host, self.port)
+        except session.OpenError:
+            return ""
+        try:
+            v = _request(conn, {"Label": LABEL, "Request": "GetValue", "Key": "UniqueDeviceID"}).get("Value")
+            return v if isinstance(v, str) else ""
+        except (session.OpenError, OSError):
+            return ""
+        finally:
+            conn.close()
+
+    def connect(self, names):
+        """A ready connection to a service. For lockdown GetValue (the
+        LOCKDOWN names) a fresh plain connection to lockdownd, which the caller
+        closes; for any other service, StartService on the live session, then a
+        connection to the port lockdownd hands back (TLS when it asks)."""
+        if names and names[0] in LOCKDOWN_NAMES:
+            return _dial(self.host, self.port)
+        service = _classic_name(names)
+        with self.lock:
+            reply = _request(self.main, {"Label": LABEL, "Request": "StartService", "Service": service})
+        if "Error" in reply:
+            raise session.OpenError("the device refused %s: %r (Developer Mode off, or an iOS the classic "
+                                    "route doesn't cover?)" % (service, reply["Error"]))
+        port = reply.get("Port")
+        if not isinstance(port, int):
+            raise session.OpenError("lockdownd gave no port for %s" % service)
+        conn = _dial(self.host, port)
+        return _wrap_tls(conn, self.record) if reply.get("EnableServiceSSL") else conn
+
+    def port(self, names):
+        raise session.OpenError("this service isn't available on the iOS 15 (classic lockdown) route")
+
+    def close(self):
+        try:
+            self.main.close()
+        except Exception:
+            pass
