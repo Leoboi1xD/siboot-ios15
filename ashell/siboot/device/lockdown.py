@@ -83,7 +83,6 @@ class _SockConn:
 
     def __init__(self, sock):
         self.sock = sock
-        self.owned = None  # a lockdown connection closed together with this one
 
     def write_all(self, data, timeout=120):
         self.sock.settimeout(timeout)
@@ -107,9 +106,6 @@ class _SockConn:
             self.sock.close()
         except OSError:
             pass
-        if self.owned is not None:
-            self.owned.close()
-            self.owned = None
 
 
 def _dial(host, port):
@@ -257,14 +253,20 @@ class ClassicSession:
         self.lock = threading.Lock()
         self.host = (session.override_endpoint() or (session.LOOPBACK, LOCKDOWN_PORT))[0]
         self.port = (session.override_endpoint() or (session.LOOPBACK, LOCKDOWN_PORT))[1]
-        self.main = _dial(self.host, self.port)
+        # Validate the pairing with a throwaway session, then close it. iOS 15
+        # port: the reference (idevice) keeps no lockdown session open while a
+        # service is used -- AfcClient::new_afc2 drops its LockdownClient as
+        # soon as the service is up -- so connect() opens a fresh session per
+        # service and closes it, and nothing lingers here either.
+        conn = _dial(self.host, self.port)
         try:
-            self._query_type(self.main)
-            if self._start_session(self.main):
-                self.main = _wrap_tls(self.main, record)
+            self._query_type(conn)
+            if self._start_session(conn):
+                conn = _wrap_tls(conn, record)
         except BaseException:
-            self.main.close()
+            conn.close()
             raise
+        conn.close()
         self.udid = record.udid or self._read_udid()
         log("device: classic lockdown session up (iOS 15 route)")
 
@@ -302,16 +304,14 @@ class ClassicSession:
     def connect(self, names):
         """A ready connection to a service. For lockdown GetValue (the
         LOCKDOWN names) a fresh plain connection to lockdownd, which the caller
-        closes. For any other service, iOS 15 port: a *fresh* lockdown session
-        (QueryType, StartSession, TLS) and then StartService -- not StartService
-        on one session held open for the whole run. An install signs with Apple
-        first (~15-20 s with no device I/O); a single kept session goes stale
-        over that gap -- lockdownd drops the idle connection, or the loopback
-        re-handshakes under it -- and the first StartService afterwards reads
-        EOF ("the device closed the connection"). A session opened here, a
-        fraction of a second before StartService, can't. The lockdown
-        connection stays open alongside the service (``owned``), closed with
-        it."""
+        closes. For any other service, iOS 15 port: a fresh lockdown session
+        (QueryType, StartSession, TLS), StartService, a connection to the port
+        lockdownd hands back (TLS when it asks), and then the lockdown session
+        is closed -- the reference (idevice ``AfcClient::new_afc2``) drops its
+        LockdownClient as soon as the service is up, and the device drops the
+        service if the session that started it stays open. Opening the session
+        a fraction of a second before StartService also means the ~15-20 s of
+        Apple-ID signing before an install can't leave a kept session stale."""
         if names and names[0] in LOCKDOWN_NAMES:
             return _dial(self.host, self.port)
         service = _classic_name(names)
@@ -322,33 +322,26 @@ class ClassicSession:
                 if self._start_session(lock_conn):
                     lock_conn = _wrap_tls(lock_conn, self.record)
                 reply = _request(lock_conn, {"Label": LABEL, "Request": "StartService", "Service": service})
-            except BaseException:
+                if "Error" in reply:
+                    raise session.OpenError("the device refused %s: %r (Developer Mode off, or an iOS the "
+                                            "classic route doesn't cover?)" % (service, reply["Error"]))
+                port = reply.get("Port")
+                if not isinstance(port, int):
+                    raise session.OpenError("lockdownd gave no port for %s" % service)
+                ssl_on = bool(reply.get("EnableServiceSSL"))
+                conn = _dial(self.host, port)
+                svc = _wrap_tls(conn, self.record) if ssl_on else conn
+            finally:
                 lock_conn.close()
-                raise
-        if "Error" in reply:
-            lock_conn.close()
-            raise session.OpenError("the device refused %s: %r (Developer Mode off, or an iOS the classic "
-                                    "route doesn't cover?)" % (service, reply["Error"]))
-        port = reply.get("Port")
-        if not isinstance(port, int):
-            lock_conn.close()
-            raise session.OpenError("lockdownd gave no port for %s" % service)
-        ssl_on = bool(reply.get("EnableServiceSSL"))
-        log("device: %s up on port %d (service TLS %s)" % (service, port, "on" if ssl_on else "off"))
-        try:
-            conn = _dial(self.host, port)
-            svc = _wrap_tls(conn, self.record) if ssl_on else conn
-        except BaseException:
-            lock_conn.close()
-            raise
-        svc.owned = lock_conn
+        log("device: %s up on port %d (service TLS %s%s)" % (
+            service, port, "on" if ssl_on else "off", ", " + svc.sock.version() if ssl_on else ""))
         return svc
 
     def port(self, names):
         raise session.OpenError("this service isn't available on the iOS 15 (classic lockdown) route")
 
     def close(self):
-        try:
-            self.main.close()
-        except Exception:
-            pass
+        # Nothing persistent to close: each service opened its own lockdown
+        # session and closed it in connect(), and the service connections are
+        # closed by their callers.
+        pass
