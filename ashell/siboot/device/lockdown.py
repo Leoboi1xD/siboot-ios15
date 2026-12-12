@@ -16,10 +16,12 @@ instead -- the one libimobiledevice and SideStore's minimuxer use:
   answers there below iOS 26.4; from 26.4 on it hangs up on loopback
   connections (SideInstaller's NOTES, SideStore#1532), so this route is for
   iOS 15-17.3.
-* ``StartSession`` (then, when lockdownd asks for it, a TLS session presenting
-  the host certificate and key) and ``StartService`` for each service, each on
-  a fresh connection to the port lockdownd hands back -- in place of RSD's
-  ``RSDCheckin``.
+* a fresh ``StartSession`` (then, when lockdownd asks for it, a TLS session
+  presenting the host certificate and key) and ``StartService`` for each
+  service -- on its own lockdown connection, then a connection to the port
+  lockdownd hands back -- in place of RSD's ``RSDCheckin``. A session per
+  service, not one held open for the whole run, so the ~15-20 s of Apple-ID
+  signing before an install can't leave a kept session stale under it.
 
 ``ClassicSession`` presents the same interface as ``session.Session``
 (``connect(names)``, ``properties``, ``udid``, ``close``), so services.py,
@@ -81,6 +83,7 @@ class _SockConn:
 
     def __init__(self, sock):
         self.sock = sock
+        self.owned = None  # a lockdown connection closed together with this one
 
     def write_all(self, data, timeout=120):
         self.sock.settimeout(timeout)
@@ -104,6 +107,9 @@ class _SockConn:
             self.sock.close()
         except OSError:
             pass
+        if self.owned is not None:
+            self.owned.close()
+            self.owned = None
 
 
 def _dial(host, port):
@@ -296,21 +302,47 @@ class ClassicSession:
     def connect(self, names):
         """A ready connection to a service. For lockdown GetValue (the
         LOCKDOWN names) a fresh plain connection to lockdownd, which the caller
-        closes; for any other service, StartService on the live session, then a
-        connection to the port lockdownd hands back (TLS when it asks)."""
+        closes. For any other service, iOS 15 port: a *fresh* lockdown session
+        (QueryType, StartSession, TLS) and then StartService -- not StartService
+        on one session held open for the whole run. An install signs with Apple
+        first (~15-20 s with no device I/O); a single kept session goes stale
+        over that gap -- lockdownd drops the idle connection, or the loopback
+        re-handshakes under it -- and the first StartService afterwards reads
+        EOF ("the device closed the connection"). A session opened here, a
+        fraction of a second before StartService, can't. The lockdown
+        connection stays open alongside the service (``owned``), closed with
+        it."""
         if names and names[0] in LOCKDOWN_NAMES:
             return _dial(self.host, self.port)
         service = _classic_name(names)
         with self.lock:
-            reply = _request(self.main, {"Label": LABEL, "Request": "StartService", "Service": service})
+            lock_conn = _dial(self.host, self.port)
+            try:
+                self._query_type(lock_conn)
+                if self._start_session(lock_conn):
+                    lock_conn = _wrap_tls(lock_conn, self.record)
+                reply = _request(lock_conn, {"Label": LABEL, "Request": "StartService", "Service": service})
+            except BaseException:
+                lock_conn.close()
+                raise
         if "Error" in reply:
+            lock_conn.close()
             raise session.OpenError("the device refused %s: %r (Developer Mode off, or an iOS the classic "
                                     "route doesn't cover?)" % (service, reply["Error"]))
         port = reply.get("Port")
         if not isinstance(port, int):
+            lock_conn.close()
             raise session.OpenError("lockdownd gave no port for %s" % service)
-        conn = _dial(self.host, port)
-        return _wrap_tls(conn, self.record) if reply.get("EnableServiceSSL") else conn
+        ssl_on = bool(reply.get("EnableServiceSSL"))
+        log("device: %s up on port %d (service TLS %s)" % (service, port, "on" if ssl_on else "off"))
+        try:
+            conn = _dial(self.host, port)
+            svc = _wrap_tls(conn, self.record) if ssl_on else conn
+        except BaseException:
+            lock_conn.close()
+            raise
+        svc.owned = lock_conn
+        return svc
 
     def port(self, names):
         raise session.OpenError("this service isn't available on the iOS 15 (classic lockdown) route")
