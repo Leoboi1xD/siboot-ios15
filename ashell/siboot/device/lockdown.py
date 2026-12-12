@@ -150,12 +150,18 @@ def _pem(data):
     return data if data.endswith(b"\n") else data + b"\n"
 
 
-def _wrap_tls(conn, record):
+def _wrap_tls(conn, record, max_tls1=False):
     """Upgrade a lockdown connection to TLS, presenting the host certificate
     and key from the pairing file. The device verifies us against the record
     it kept at pairing; we don't verify the device (the loopback already
     reaches our own iPhone), so CERT_NONE. a-Shell's OpenSSL is told to accept
-    lockdownd's old TLS and small certificate (TLS 1.0, SECLEVEL 0)."""
+    lockdownd's old TLS and small certificate (SECLEVEL 0).
+
+    iOS 15 port: ``max_tls1`` caps the handshake at TLS 1.0, which the lockdown
+    *services* (AFC, installation_proxy, ...) need -- they finish a TLS 1.2
+    handshake and then drop the connection on the first byte, which the
+    reference (idevice) avoids by capping service TLS at 1.0. lockdownd's own
+    session connection is happy at TLS 1.2, so it's left uncapped."""
     tmp = None
     try:
         fd, tmp = tempfile.mkstemp(prefix="siboot-lockdown-", suffix=".pem")
@@ -167,10 +173,12 @@ def _wrap_tls(conn, record):
         ctx.verify_mode = ssl.CERT_NONE
         try:
             ctx.minimum_version = ssl.TLSVersion.TLSv1
+            if max_tls1:
+                ctx.maximum_version = ssl.TLSVersion.TLSv1
         except (ValueError, AttributeError):
             pass
         try:
-            ctx.set_ciphers("DEFAULT@SECLEVEL=0")
+            ctx.set_ciphers("ALL:!aNULL:!eNULL:@SECLEVEL=0" if max_tls1 else "DEFAULT@SECLEVEL=0")
         except ssl.SSLError:
             pass
         ctx.load_cert_chain(tmp)
@@ -330,7 +338,7 @@ class ClassicSession:
                     raise session.OpenError("lockdownd gave no port for %s" % service)
                 ssl_on = bool(reply.get("EnableServiceSSL"))
                 conn = _dial(self.host, port)
-                svc = _wrap_tls(conn, self.record) if ssl_on else conn
+                svc = _wrap_tls(conn, self.record, max_tls1=True) if ssl_on else conn
             finally:
                 lock_conn.close()
         log("device: %s up on port %d (service TLS %s%s)" % (
