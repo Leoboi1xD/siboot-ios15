@@ -117,7 +117,8 @@ def display_name(d):
 def steps_for(build):
     name = catalog.SHORT[build]
     titles = {"network": "Connect the VPN", "pair": "Get pairing file", "connect": "Open the device link",
-              "signin": "Sign in to Apple ID", "download": "Use your imported IPA" if build == catalog.CUSTOM
+              "signin": "Sign in to Apple ID",
+              "download": "Use your imported IPA" if build in (catalog.CUSTOM, catalog.SIDEINSTALLER)
               else "Download %s" % name, "sign": "Sign the app",
               "install": "Install it" if build == catalog.CUSTOM else "Install %s" % name, "finish": "Finish setup"}
     return [{"key": k, "title": titles[k], "state": PENDING} for k in STEPS]
@@ -978,6 +979,8 @@ class App:
                 if k:
                     log("install: %s; installing the kept %s %s" % (e, catalog.NAMES[build], k.get("version")))
                     return kept, None
+                if build == catalog.SIDEINSTALLER:
+                    raise Failure(str(e))  # iOS 15 port: local-IPA message, no GitHub/Loopback note
                 raise Failure("%s Where GitHub is blocked: turn Loopback off, connect the VPN that reaches "
                               "GitHub, and tap Install. siboot gets %s first, then asks for Loopback."
                               % (e, catalog.SHORT[build]))

@@ -51,6 +51,7 @@ iOS version.
 | `siboot/__init__.py` | Marks the build `2.3.0-ios15` and points updates at the private fork, so `siboot update` can't pull the official build over the port. |
 | `ashell/local_install.py` | **New.** Installs from the local `bin/siboot.zip` with no download — the fork is private, so the usual `curl … \| sh` can't reach it. |
 | `ashell/bin/siboot.zip` | Rebuilt from the patched source with `build.py` (which also re-stamps the SHA-256 in `install.sh`). |
+| `siboot/catalog.py`, `siboot/app.py` | The **SideInstaller** button installs your own local IPA (`~/Documents/sideinstaller-ios15.ipa`), copied not downloaded, instead of FrizzleM's GitHub release. |
 
 The RemotePairing route (iOS 27) and the RSD route (iOS 17.4+) are untouched:
 which route runs is decided by the kind of pairing file, so one build serves
@@ -107,12 +108,30 @@ official build over the port.
 4. **Run `siboot`**, pick an app on the Install tab, and tap **Install**. There
    is no "Start pairing" step on this route — the imported file is the pairing.
 
+## Installing SideInstaller itself
+
+On this port the **SideInstaller** button installs *your own* iOS 15 build, not
+FrizzleM's GitHub release — its licence forbids publishing a derivative IPA, and
+the official build doesn't run on iOS 15. Put your `sideinstaller-ios15` IPA at
+the top of a-Shell's folder, named exactly `sideinstaller-ios15.ipa`:
+
+    ~/Documents/sideinstaller-ios15.ipa
+
+(in Files, *On My iPhone › a-Shell*). Then tap **SideInstaller** on the Install
+tab: siboot copies that local IPA, signs it with your Apple Account and installs
+it — nothing is downloaded. If the file isn't there, siboot tells you where to
+put it instead of fetching the official build. SideStore, LiveContainer, Madeira
+and AltStore still come from their normal sources, and the generic **Custom
+.ipa** option still installs any IPA you point it at.
+
 ## What's verified, and what isn't
 
 - **Verified here:** the pure logic — classic-file detection and parsing, the
   route split (classic file → `ClassicSession`, RemotePairing file → the normal
-  `Session`), the RSD→classic service-name mapping, and PEM handling — is unit
-  tested (31 checks, all passing), and the whole package byte-compiles.
+  `Session`), the RSD→classic service-name mapping, PEM handling, and the local
+  SideInstaller catalog path (resolve, the `file://` copy, the missing-file
+  message) — is unit tested (44 checks, all passing), and the whole package
+  byte-compiles.
 - **Not verified:** it has **never run on an iOS 15 device.** The real risks are
   all in the one path a unit test can't reach:
   1. **lockdownd's TLS session** negotiating with a-Shell's OpenSSL (old TLS,

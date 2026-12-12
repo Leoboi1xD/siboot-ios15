@@ -3,6 +3,11 @@
 LiveContainer + SideStore, Madeira and AltStore, each from where
 SideInstaller gets it, and an IPA of the user's (Custom).
 
+iOS 15 port: SideInstaller is installed from your own local IPA
+(`local_sideinstaller_path()`), not FrizzleM's GitHub release -- its licence
+forbids publishing a derivative IPA, and the official build doesn't run on
+iOS 15. Everything below is unchanged.
+
 * SideInstaller, SideStore and LiveContainer + SideStore: their GitHub
   releases' direct download links, the stable one read off the redirect
   GitHub answers `releases/latest/download/…` with (no API, which is
@@ -144,6 +149,13 @@ class Release:
 
 def downloads_dir():
     return state.path("downloads")
+
+
+def local_sideinstaller_path():
+    """iOS 15 port: where the SideInstaller button looks for your own IPA --
+    the top of a-Shell's folder (~/Documents), so you can drop it in via
+    Files -> On My iPhone -> a-Shell."""
+    return os.path.join(os.path.dirname(state.home()), "sideinstaller-ios15.ipa")
 
 
 def kept_path(build, channel, picked=None):
@@ -330,6 +342,17 @@ def latest(build, channel, ios):
             MADEIRA_REPO, tag, version), tag)
     if build == CUSTOM:
         raise CatalogError("A custom IPA isn't downloaded.")
+    if build == SIDEINSTALLER:
+        # iOS 15 port: install your own SideInstaller build from a local IPA,
+        # not FrizzleM's GitHub release (its licence forbids publishing a
+        # derivative IPA, and the official build doesn't run on iOS 15).
+        path = local_sideinstaller_path()
+        if not os.path.isfile(path):
+            raise CatalogError(
+                "This iOS 15 port installs your own SideInstaller IPA. Put it at %s "
+                "(Files -> On My iPhone -> a-Shell), then tap Install." % path)
+        st = os.stat(path)
+        return Release("local build", "file://" + path, "local:%d:%d" % (st.st_size, int(st.st_mtime)))
     repo, asset = REPOS[build], ASSETS[build]
     if channel == STABLE:
         url = "https://github.com/%s/releases/latest/download/%s" % (repo, asset)
@@ -358,8 +381,8 @@ def versions(build, channel, ios):
         return altstore_versions(ios)
     if build == MADEIRA and channel == NIGHTLY:
         return madeira_builds(10)
-    if build == CUSTOM or channel == NIGHTLY:
-        return []
+    if build in (CUSTOM, SIDEINSTALLER) or channel == NIGHTLY:
+        return []  # SIDEINSTALLER: iOS 15 port installs a local IPA, no version list
     listed = api("repos/%s/releases?per_page=20" % REPOS[build])
     out = []
     for r in listed if isinstance(listed, list) else []:
@@ -512,8 +535,34 @@ def _remove(path):
         pass
 
 
+def _copy_local(src, dest, progress):
+    """A local file (the iOS 15 port's SideInstaller IPA) copied to `dest`; its
+    size and SHA-256, reported like a download."""
+    try:
+        total = os.path.getsize(src)
+        digest = hashlib.sha256()
+        received = 0
+        with open(src, "rb") as r, open(dest, "wb") as f:
+            while True:
+                piece = r.read(1 << 20)
+                if not piece:
+                    break
+                f.write(piece)
+                digest.update(piece)
+                received += len(piece)
+                progress(received, max(total, received))
+    except OSError as e:
+        _remove(dest)
+        raise CatalogError("Couldn't read the local IPA at %s: %s" % (src, e.strerror or e))
+    return received, digest.hexdigest()
+
+
 def fetch(url, dest, progress):
-    """`url` into `dest`, written 4 MB at a time; its size and SHA-256."""
+    """`url` into `dest`, written 4 MB at a time; its size and SHA-256. A
+    file:// URL (the iOS 15 port's local SideInstaller) is copied, not
+    downloaded."""
+    if url.startswith("file://"):
+        return _copy_local(url[len("file://"):], dest, progress)
     try:
         r = client(20 * 60).get(url)
     except http.HttpError as e:
