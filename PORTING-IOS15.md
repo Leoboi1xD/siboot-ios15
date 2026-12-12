@@ -48,10 +48,46 @@ iOS version.
 | `siboot/app.py` | Routes a classic pairing file to `ClassicSession`. |
 | `siboot/main.py` | `siboot import FILE` — load a computer-made pairing file. |
 | `siboot/handoff.py` | Hands an installed app the classic file (not the RemotePairing marker) on this route. |
+| `siboot/__init__.py` | Marks the build `2.3.0-ios15` and points updates at the private fork, so `siboot update` can't pull the official build over the port. |
+| `ashell/local_install.py` | **New.** Installs from the local `bin/siboot.zip` with no download — the fork is private, so the usual `curl … \| sh` can't reach it. |
+| `ashell/bin/siboot.zip` | Rebuilt from the patched source with `build.py` (which also re-stamps the SHA-256 in `install.sh`). |
 
 The RemotePairing route (iOS 27) and the RSD route (iOS 17.4+) are untouched:
 which route runs is decided by the kind of pairing file, so one build serves
 both.
+
+## Installing this build
+
+siboot's normal install is a one-line `curl … | sh` that downloads the build
+from a public URL, and `build.py` has stamped this repo's `install.sh` and
+`bin/siboot.zip` to match. But the fork is **private**, so a plain `curl` can't
+fetch it. Two ways in:
+
+**Local install — keeps the repo private, downloads nothing.**
+
+1. On the iPhone, sign in to GitHub in Safari, open this repo on the
+   `port/ios15` branch, and use **Code › Download ZIP** (a private repo
+   downloads fine while you're signed in).
+2. In the **Files** app, long-press the `.zip` and **Uncompress** it, then move
+   the resulting folder into a-Shell's area (**On My iPhone › a-Shell**).
+3. In a-Shell, run the local installer (adjust the path to where you put the
+   folder):
+   ```sh
+   python3 ~/Documents/siboot-ios15-port-ios15/ashell/local_install.py
+   ```
+   It prints `siboot 2.3.0-ios15 is installed`. From then on, just type
+   `siboot`.
+
+**Temporarily public — simplest, but the repo is briefly public.** Make the
+repo public, paste the normal install line into a-Shell, then set it private
+again:
+```sh
+curl -fsSL https://raw.githubusercontent.com/Leoboi1xD/siboot-ios15/port/ios15/ashell/install.sh | sh
+```
+
+Either way, `siboot update` and About's Check for updates point at the private
+fork, so they find nothing and leave this build in place — they never pull the
+official build over the port.
 
 ## Using it on iOS 15
 
@@ -63,7 +99,8 @@ both.
    Copy the resulting `.plist` to the iPhone (AirDrop, Files, iCloud Drive…).
 2. **Install a-Shell and WireGuard** (both free on the App Store) and turn on
    **Loopback** in WireGuard, as siboot's normal setup describes.
-3. **Install siboot** with its install line, then import your file:
+3. **Install this build** — see *Installing this build* above; the one-line
+   install can't reach a private repo. Then import your file:
    ```sh
    siboot import ~/Documents/pairingfile.plist
    ```

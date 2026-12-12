@@ -1,7 +1,9 @@
 #!/bin/sh
 # siboot for a-Shell or a-Shell mini (App Store). Paste into either and press Return:
-#   curl -fsSL https://raw.githubusercontent.com/FrizzleM/siboot/main/ashell/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Leoboi1xD/siboot-ios15/port/ios15/ashell/install.sh | sh
 # It installs siboot and opens it. BRANCH below is where it downloads from.
+# iOS 15 port: this repo is private, so the line above only works while it is
+# public -- the usual route is ashell/local_install.py (see PORTING-IOS15.md).
 #
 # Puts siboot (ashell/bin/siboot.zip, checked against SHA256 below) in
 # Documents/.siboot/app and the siboot command in Documents/bin, where
@@ -21,11 +23,11 @@
 # a-Shell and a-Shell mini name themselves in TERM_PROGRAM, as siboot reads it
 # (siboot/ashell.py). Pasted anywhere else (Open Minis, a computer), the line
 # installs nothing and says where siboot runs (as BariStore 1.3.0's does).
-SHA256=c8e62ecf1ae624e983804e6ea9fc82d3b178299eded77ee99ffba720d6812337
-VERSION=2.3.0
-BRANCH=main
+SHA256=760c39b7704158f1ec986c6015acf5f5d2fa2d90d3fa74b3e25f69305530da99
+VERSION=2.3.0-ios15
+BRANCH=port/ios15
 FILE=ashell/bin/siboot.zip
-BASES="${SIBOOT_BASE:-https://raw.githubusercontent.com/FrizzleM/siboot/$BRANCH https://cdn.jsdelivr.net/gh/FrizzleM/siboot@$BRANCH https://fastly.jsdelivr.net/gh/FrizzleM/siboot@$BRANCH https://gcore.jsdelivr.net/gh/FrizzleM/siboot@$BRANCH}"
+BASES="${SIBOOT_BASE:-https://raw.githubusercontent.com/Leoboi1xD/siboot-ios15/$BRANCH https://cdn.jsdelivr.net/gh/Leoboi1xD/siboot-ios15@$BRANCH https://fastly.jsdelivr.net/gh/Leoboi1xD/siboot-ios15@$BRANCH https://gcore.jsdelivr.net/gh/Leoboi1xD/siboot-ios15@$BRANCH}"
 
 DOCS="$HOME/Documents"
 WORK="$DOCS/.siboot/install"
@@ -34,7 +36,7 @@ installed=0
 if [ "$TERM_PROGRAM" != "a-Shell" ]; then
   echo "siboot runs in a-Shell or a-Shell mini, free on the"
   echo "App Store. Open one of them and paste this line there:"
-  echo "  curl -fsSL https://raw.githubusercontent.com/FrizzleM/siboot/main/ashell/install.sh | sh"
+  echo "  curl -fsSL https://raw.githubusercontent.com/Leoboi1xD/siboot-ios15/port/ios15/ashell/install.sh | sh"
   ok=0
 fi
 if [ "$ok" = 1 ]; then
