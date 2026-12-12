@@ -202,14 +202,17 @@ class Afc:
 
 def install(session, ipa, progress):
     """Uploads the IPA at `ipa` (read from the file a piece at a time) to
-    /PublicStaging and installs it as a developer package."""
-    remote = "/PublicStaging/siboot-%s.ipa" % uuid.uuid4().hex[:12]
+    PublicStaging and installs it as a developer package."""
+    # iOS 15 port: AFC paths are relative to the media jail, no leading slash.
+    # The reference (idevice install helpers) uses "PublicStaging"; an absolute
+    # "/PublicStaging" is a candidate for iOS 15 AFC dropping the connection.
+    remote = "PublicStaging/siboot-%s.ipa" % uuid.uuid4().hex[:12]
     started = time.monotonic()
     size = os.path.getsize(ipa)
     afc = Afc.open(session)
     try:
         try:
-            afc.mkdir("/PublicStaging")
+            afc.mkdir("PublicStaging")
         except ServiceError:
             pass
         with open(ipa, "rb") as f:
