@@ -61,7 +61,9 @@ def stamp(sha, v):
     text, m = re.subn(r"^VERSION=\S+$", "VERSION=" + v, text, flags=re.M)
     if n != 1 or m != 1:
         sys.exit("install.sh has no SHA256= or VERSION= line")
-    with open(INSTALL, "w", encoding="utf-8") as f:
+    # newline="\n": install.sh is a dash script; CRLF (the Windows text-mode
+    # default) makes a-Shell's sh fail with "word unexpected (expecting do)".
+    with open(INSTALL, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
 
 

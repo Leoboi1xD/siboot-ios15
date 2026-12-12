@@ -1,0 +1,4 @@
+# a-Shell runs install.sh with dash; CRLF breaks it. Keep shell scripts LF.
+*.sh text eol=lf
+# The build bundle is binary -- never line-ending-normalize it.
+*.zip binary
