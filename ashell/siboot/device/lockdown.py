@@ -79,14 +79,33 @@ def _classic_name(names):
 
 class _SockConn:
     """A connection with the interface services.py expects (``write_all`` /
-    ``read_exact`` / ``close``), over a plain or TLS socket to the loopback."""
+    ``read_exact`` / ``close``), over a plain or TLS socket to the loopback.
 
-    def __init__(self, sock):
+    iOS 15 port: a traced TLS connection (``_wrap_tls`` with a label) keeps the
+    TLS messages seen since its handshake in ``trace``; when it fails they go
+    to the log, so it says how the device ended it (which alert, or none)."""
+
+    def __init__(self, sock, trace=None, label=None):
         self.sock = sock
+        self.trace = trace
+        self.label = label
+
+    def _note(self, what):
+        if self.trace is not None:
+            seen = " ".join(self.trace) or "nothing"
+            # Only "<" is the iPhone. On a bare TCP close OpenSSL 3 notes its own
+            # ">alert(fatal DECODE_ERROR)" (its reaction to the early end).
+            if not any(t.startswith("<") for t in self.trace):
+                seen += " (the iPhone sent no TLS alert: it just closed TCP)"
+            log("device: %s: %s; TLS since the handshake: %s" % (self.label, what, seen))
 
     def write_all(self, data, timeout=120):
         self.sock.settimeout(timeout)
-        self.sock.sendall(data)
+        try:
+            self.sock.sendall(data)
+        except OSError as e:
+            self._note("sending failed (%s)" % e)
+            raise
 
     def read_exact(self, n, timeout=60):
         self.sock.settimeout(timeout)
@@ -95,8 +114,13 @@ class _SockConn:
             try:
                 chunk = self.sock.recv(n - len(out))
             except socket.timeout as e:
+                self._note("the device stopped answering")
                 raise ClassicError("the device stopped answering") from e
+            except OSError as e:
+                self._note("reading failed (%s)" % e)
+                raise
             if not chunk:
+                self._note("the device closed the connection")
                 raise ClassicError("the device closed the connection")
             out += chunk
         return bytes(out)
@@ -150,21 +174,70 @@ def _pem(data):
     return data if data.endswith(b"\n") else data + b"\n"
 
 
-def _wrap_tls(conn, record):
+def _tracer(trace):
+    """A TLS message callback (CPython's SSLContext._msg_callback debugging
+    hook) noting each handshake message and alert, never application data:
+    ">" sent, "<" received, with sizes. iOS 15 port: shows whether the device
+    asked for our certificate and got it (an empty Certificate is 7 bytes),
+    and what TLS said when the device dropped a service connection."""
+    def callback(conn, direction, version, content_type, msg_type, data):
+        try:
+            kind = getattr(content_type, "name", content_type)
+            if kind in ("HEADER", "INNER_CONTENT_TYPE", "APPLICATION_DATA"):
+                return
+            arrow = ">" if direction == "write" else "<"
+            name = getattr(msg_type, "name", msg_type)
+            if kind == "ALERT":
+                level = {1: "warning", 2: "fatal"}.get(data[0] if data else None, "?")
+                trace.append("%salert(%s %s)" % (arrow, level, name))
+            elif kind == "CHANGE_CIPHER_SPEC":
+                trace.append("%sCCS" % arrow)
+            else:
+                trace.append("%s%s(%d)" % (arrow, name, len(data)))
+        except Exception:
+            pass
+    return callback
+
+
+def _device_cert_check(tls, record):
+    """Whether the certificate the device presented is the pairing file's
+    DeviceCertificate. They match when the file is the record the device
+    keeps for this HostID; a mismatch means the file is stale (the iPhone was
+    paired again since it was made)."""
+    try:
+        peer = tls.getpeercert(binary_form=True)
+    except (ValueError, ssl.SSLError):
+        peer = None
+    if not peer:
+        return "no certificate"
+    try:
+        mine = ssl.PEM_cert_to_DER_cert(bytes(record.device_cert).decode("ascii", "replace").strip())
+    except Exception:
+        mine = None
+    if not mine:
+        return "a certificate (the pairing file has no DeviceCertificate to compare)"
+    if peer == mine:
+        return "the pairing file's DeviceCertificate (the file matches the iPhone's record)"
+    return "a certificate that is NOT the pairing file's DeviceCertificate (the file may be stale)"
+
+
+def _wrap_tls(conn, record, label=None):
     """Upgrade a lockdown connection to TLS, presenting the host certificate
     and key from the pairing file. The device verifies us against the record
     it kept at pairing; we don't verify the device (the loopback already
-    reaches our own iPhone), so CERT_NONE. a-Shell's OpenSSL is told to accept
-    lockdownd's old small certificate (SECLEVEL 0).
+    reaches our own iPhone), so CERT_NONE.
 
-    iOS 15 port: the reference (idevice) treats only iOS < 5 as "legacy"; iOS
-    15-17.3 are not, so it does NOT cap the version or force a legacy cipher.
-    It does a default (TLS 1.2+) handshake with the SNI server name "Device"
-    for both the lockdown session and every service -- and the services need
-    that SNI to carry data after the handshake (without it they finish the
-    handshake and then drop the connection on the first byte). So this does the
-    same for both: no version cap, and server_hostname "Device"."""
+    iOS 15 port: one handshake for lockdownd's session and every service, as
+    the working references do it: pymobiledevice3's (Python, this same ssl
+    module) cipher list "ALL:!aNULL:!eNULL" at SECLEVEL 0 and
+    OP_LEGACY_SERVER_CONNECT, and idevice's SNI server name "Device". iOS 15
+    is not "legacy" to idevice (only iOS < 5 is), so there's no version cap.
+
+    With ``label`` the handshake's messages and the device's certificate are
+    logged, and the connection keeps noting TLS messages for the log in case
+    it fails later (``_SockConn._note``)."""
     tmp = None
+    trace = [] if label else None
     try:
         fd, tmp = tempfile.mkstemp(prefix="siboot-lockdown-", suffix=".pem")
         with os.fdopen(fd, "wb") as f:
@@ -177,16 +250,29 @@ def _wrap_tls(conn, record):
             ctx.minimum_version = ssl.TLSVersion.TLSv1
         except (ValueError, AttributeError):
             pass
-        try:
-            ctx.set_ciphers("DEFAULT@SECLEVEL=0")
-        except ssl.SSLError:
-            pass
+        for ciphers in ("ALL:!aNULL:!eNULL:@SECLEVEL=0", "ALL:!aNULL:!eNULL"):
+            try:
+                ctx.set_ciphers(ciphers)
+                break
+            except ssl.SSLError:
+                pass
+        ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
         ctx.load_cert_chain(tmp)
-        # SNI "Device" matches the reference (idevice into_ssl("Device")); the
-        # lockdown services need it to carry data after the handshake.
+        if trace is not None:
+            try:
+                ctx._msg_callback = _tracer(trace)
+            except (AttributeError, TypeError, NotImplementedError):
+                trace = None
         tls = ctx.wrap_socket(conn.sock, server_side=False, server_hostname="Device")
-        return _SockConn(tls)
+        if trace is not None:
+            log("device: %s TLS handshake (> siboot, < iPhone): %s" % (label, " ".join(trace) or "(nothing traced)"))
+            del trace[:]
+        if label:
+            log("device: %s presented %s" % (label, _device_cert_check(tls, record)))
+        return _SockConn(tls, trace, label)
     except (ssl.SSLError, OSError) as e:
+        if trace:
+            log("device: %s TLS handshake failed after: %s" % (label, " ".join(trace)))
         conn.close()
         raise ClassicError("the lockdown TLS session failed: %s" % e) from e
     finally:
@@ -272,7 +358,7 @@ class ClassicSession:
         try:
             self._query_type(conn)
             if self._start_session(conn):
-                conn = _wrap_tls(conn, record)
+                conn = _wrap_tls(conn, record, label="lockdownd")
         except BaseException:
             conn.close()
             raise
@@ -340,11 +426,11 @@ class ClassicSession:
                     raise session.OpenError("lockdownd gave no port for %s" % service)
                 ssl_on = bool(reply.get("EnableServiceSSL"))
                 conn = _dial(self.host, port)
-                svc = _wrap_tls(conn, self.record) if ssl_on else conn
+                svc = _wrap_tls(conn, self.record, label=service) if ssl_on else conn
             finally:
                 lock_conn.close()
-        log("device: %s up on port %d (service TLS %s%s)" % (
-            service, port, "on" if ssl_on else "off", ", " + svc.sock.version() if ssl_on else ""))
+        log("device: %s up on port %d (service TLS %s)" % (
+            service, port, "on, %s %s" % (svc.sock.version(), (svc.sock.cipher() or ("?",))[0]) if ssl_on else "off"))
         return svc
 
     def port(self, names):

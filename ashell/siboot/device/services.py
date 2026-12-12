@@ -200,9 +200,30 @@ class Afc:
 
 # --- installation_proxy -----------------------------------------------------------
 
+def _probe_plist_service(session):
+    """iOS 15 port, a diagnostic for the classic route: whether a plist
+    service (installation_proxy) answers at all before AFC is tried. Logged
+    only, never fatal: it tells "every service drops" from "only AFC does"."""
+    try:
+        s = ServiceConn.open(session, INSTALL)
+        try:
+            reply = s.request({"Command": "Lookup", "ClientOptions": {
+                "ApplicationType": "User", "ReturnAttributes": ["CFBundleIdentifier"]}})
+        finally:
+            s.close()
+        apps = reply.get("LookupResult")
+        log("install: probe: installation_proxy answered (%s, %s user apps)" % (
+            reply.get("Status") or reply.get("Error") or "no status",
+            len(apps) if isinstance(apps, dict) else "?"))
+    except Exception as e:
+        log("install: probe: installation_proxy failed: %s" % e)
+
+
 def install(session, ipa, progress):
     """Uploads the IPA at `ipa` (read from the file a piece at a time) to
     PublicStaging and installs it as a developer package."""
+    if not getattr(session, "rsd_checkin", True):
+        _probe_plist_service(session)
     # iOS 15 port: AFC paths are relative to the media jail, no leading slash.
     # The reference (idevice install helpers) uses "PublicStaging"; an absolute
     # "/PublicStaging" is a candidate for iOS 15 AFC dropping the connection.
